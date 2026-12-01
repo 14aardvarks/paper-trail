@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import threading
 import zipfile
@@ -21,6 +23,10 @@ CONFIG = os.path.join(DATA, "config.json")
 PL_URL = os.environ.get("PAPERLESS_URL", "https://paperless.example.com").rstrip("/")
 PL_TOKEN = os.environ.get("PAPERLESS_TOKEN", "")
 AMOUNT_FIELD = os.environ.get("AMOUNT_FIELD", "amount")
+ACTUAL_URL = os.environ.get("ACTUAL_URL", "").rstrip("/")
+ACTUAL_API_KEY = os.environ.get("ACTUAL_API_KEY", "")
+ACTUAL_SYNC_ID = os.environ.get("ACTUAL_SYNC_ID", "")
+ACTUAL_ON = bool(ACTUAL_URL and ACTUAL_API_KEY and ACTUAL_SYNC_ID)
 
 os.makedirs(EXPORTS, exist_ok=True)
 if os.environ.get("TZ"):
@@ -81,7 +87,8 @@ def save_banks(items):
 
 
 def latest_export():
-    files = sorted(glob.glob(os.path.join(EXPORTS, "*.csv")))
+    files = glob.glob(os.path.join(EXPORTS, "*.csv")) + glob.glob(os.path.join(EXPORTS, "*.zip"))
+    files.sort(key=lambda p: (os.path.getmtime(p), p))
     return files[-1] if files else None
 
 
@@ -92,6 +99,16 @@ def export_accounts():
             names.update(x.strip() for x in b.get(k, "").split(";") if x.strip())
     path = latest_export()
     if not path:
+        return sorted(names, key=str.lower)
+    if path.lower().endswith(".zip"):
+        try:
+            con = mr.open_actual(path)
+            for (n,) in con.execute("SELECT name FROM accounts WHERE COALESCE(tombstone, 0) = 0"):
+                if n:
+                    names.add(n)
+            con.close()
+        except Exception:
+            pass
         return sorted(names, key=str.lower)
     with open(path, newline="", encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
@@ -238,6 +255,8 @@ INDEX = HEAD + """
 <button>Upload and check</button></form>
 <form data-busy class="row" style="margin-top:8px" method="post" action="{{ url_for('rerun') }}">
 <input type="hidden" name="year" value="{{ year }}"><button class="alt">Re-run on latest export</button></form>
+{% if actual_on %}<form data-busy class="row" style="margin-top:8px" method="post" action="{{ url_for('pull') }}">
+<input type="hidden" name="year" value="{{ year }}"><button>Pull from Actual and check</button></form>{% endif %}
 </div>
 {% if not businesses %}<div class="card">No accounts yet. <a href="{{ url_for('settings') }}">Add one in Settings.</a></div>{% endif %}
 {% if r %}
@@ -377,7 +396,7 @@ SETTINGS = HEAD + """
 def page(template, error=None, msg=None, **kw):
     r = load_results()
     return render_template_string(template, css=CSS, r=r, error=error, msg=msg,
-                                  businesses=load_config(), banks=saved_banks(),
+                                  businesses=load_config(), banks=saved_banks(), actual_on=ACTUAL_ON,
                                   year=(r or {}).get("year", dt.date.today().year), **kw)
 
 
@@ -484,6 +503,36 @@ def upload():
     except Exception as e:
         return page(INDEX, error="Check failed: %s" % e), 500
     return redirect(url_for("index", msg="Checked."))
+
+
+@app.post("/pull")
+def pull():
+    if not ACTUAL_ON:
+        return page(INDEX, error="Set ACTUAL_URL, ACTUAL_API_KEY and ACTUAL_SYNC_ID to pull from Actual."), 400
+    tmp = tempfile.mkdtemp()
+    try:
+        r = subprocess.run(["node", "/app/actual_pull.mjs", tmp], capture_output=True, text=True, timeout=240,
+                           env=dict(os.environ, NODE_PATH="/app/node_modules"))
+        if r.returncode != 0:
+            return page(INDEX, error="Pull failed: %s" % (r.stderr.strip()[-300:] or "unknown error")), 502
+        db = r.stdout.strip().splitlines()[-1]
+        name = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-actual.zip"
+        with zipfile.ZipFile(os.path.join(EXPORTS, name), "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(db, "db.sqlite")
+    except Exception as e:
+        return page(INDEX, error="Pull failed: %s" % e), 502
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    for ext in ("*.csv", "*.zip"):
+        for old in sorted(glob.glob(os.path.join(EXPORTS, ext)))[:-12]:
+            os.remove(old)
+    if not load_config():
+        return redirect(url_for("settings", msg="Pulled from Actual. Add an account to run the check."))
+    try:
+        run_all(parse_year())
+    except Exception as e:
+        return page(INDEX, error="Check failed: %s" % e), 500
+    return redirect(url_for("index", msg="Pulled from Actual and checked."))
 
 
 @app.post("/rerun")

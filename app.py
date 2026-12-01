@@ -92,7 +92,23 @@ def latest_export():
     return files[-1] if files else None
 
 
+def live_export():
+    path = latest_export()
+    return bool(path and path.lower().endswith(".zip"))
+
+
 def export_accounts():
+    if live_export():
+        try:
+            con = mr.open_actual(latest_export())
+            rows = con.execute("""SELECT DISTINCT a.name FROM accounts a
+                JOIN transactions t ON t.acct = a.id
+                WHERE COALESCE(a.tombstone, 0) = 0 AND COALESCE(t.tombstone, 0) = 0
+                  AND COALESCE(t.isChild, 0) = 0 AND a.name IS NOT NULL""").fetchall()
+            con.close()
+            return sorted((r[0] for r in rows), key=str.lower)
+        except Exception:
+            pass
     names = set(saved_banks())
     for b in load_config():
         for k in ("account", "personal"):
@@ -358,13 +374,13 @@ document.querySelectorAll('form[data-busy]').forEach(function(f){f.addEventListe
 </main></body></html>"""
 
 SETTINGS = HEAD + """
-<h2>Bank accounts</h2>
+{% if not live %}<h2>Bank accounts</h2>
 <div class="mut">Names must match the Account column in your bank export. Accounts found in an uploaded export are added automatically; add any others here.</div>
 <div class="card">
 {% for a in banks %}<form method="post" action="{{ url_for('bank_delete') }}" class="row" style="margin-bottom:6px"><span style="min-width:240px">{{ a }}</span><input type="hidden" name="name" value="{{ a }}"><button class="alt">Remove</button></form>{% endfor %}
 {% if not banks %}<div class="mut" style="margin-bottom:8px">None saved yet.</div>{% endif %}
 <form method="post" action="{{ url_for('bank_add') }}" class="row"><input name="name" required placeholder="Bank account name" style="min-width:240px"><button>Add bank account</button></form>
-</div>
+</div>{% endif %}
 <h2>Accounts</h2>
 <div class="mut">Each account here is a group you review on the Check page: a name, the Paperless tag its receipts carry, and the bank accounts whose transactions belong to it.</div>
 {% if businesses %}<div class="card scroll"><table><tr><th>Name</th><th>Paperless tag</th><th>Bank accounts</th><th>Also checked</th><th></th></tr>
@@ -397,7 +413,7 @@ def page(template, error=None, msg=None, **kw):
     r = load_results()
     kw.setdefault("stale", None)
     return render_template_string(template, css=CSS, r=r, error=error, msg=msg,
-                                  businesses=load_config(), banks=saved_banks(), actual_on=ACTUAL_ON,
+                                  businesses=load_config(), banks=saved_banks(), actual_on=ACTUAL_ON, live=live_export(),
                                   year=(r or {}).get("year", dt.date.today().year), **kw)
 
 

@@ -395,6 +395,7 @@ SETTINGS = HEAD + """
 
 def page(template, error=None, msg=None, **kw):
     r = load_results()
+    kw.setdefault("stale", None)
     return render_template_string(template, css=CSS, r=r, error=error, msg=msg,
                                   businesses=load_config(), banks=saved_banks(), actual_on=ACTUAL_ON,
                                   year=(r or {}).get("year", dt.date.today().year), **kw)

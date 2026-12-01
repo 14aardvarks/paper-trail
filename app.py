@@ -76,61 +76,25 @@ def row_key(date, payee, amount):
     return "%s|%s|%s" % (date, payee, amount)
 
 
-def saved_banks():
-    return _read().get("bank_accounts", [])
-
-
-def save_banks(items):
-    d = _read()
-    d["bank_accounts"] = sorted(set(items), key=str.lower)
-    _write(d)
-
-
 def latest_export():
-    files = glob.glob(os.path.join(EXPORTS, "*.csv")) + glob.glob(os.path.join(EXPORTS, "*.zip"))
-    files.sort(key=lambda p: (os.path.getmtime(p), p))
+    files = sorted(glob.glob(os.path.join(EXPORTS, "*.zip")))
     return files[-1] if files else None
 
 
-def live_export():
-    path = latest_export()
-    return bool(path and path.lower().endswith(".zip"))
-
-
 def export_accounts():
-    if live_export():
-        try:
-            con = mr.open_actual(latest_export())
-            rows = con.execute("""SELECT DISTINCT a.name FROM accounts a
-                JOIN transactions t ON t.acct = a.id
-                WHERE COALESCE(a.tombstone, 0) = 0 AND COALESCE(t.tombstone, 0) = 0
-                  AND COALESCE(t.isChild, 0) = 0 AND a.name IS NOT NULL""").fetchall()
-            con.close()
-            return sorted((r[0] for r in rows), key=str.lower)
-        except Exception:
-            pass
-    names = set(saved_banks())
-    for b in load_config():
-        for k in ("account", "personal"):
-            names.update(x.strip() for x in b.get(k, "").split(";") if x.strip())
     path = latest_export()
     if not path:
-        return sorted(names, key=str.lower)
-    if path.lower().endswith(".zip"):
-        try:
-            con = mr.open_actual(path)
-            for (n,) in con.execute("SELECT name FROM accounts WHERE COALESCE(tombstone, 0) = 0"):
-                if n:
-                    names.add(n)
-            con.close()
-        except Exception:
-            pass
-        return sorted(names, key=str.lower)
-    with open(path, newline="", encoding="utf-8-sig") as f:
-        for r in csv.DictReader(f):
-            if r.get("Account"):
-                names.add(r["Account"])
-    return sorted(names, key=str.lower)
+        return []
+    try:
+        con = mr.open_actual(path)
+        rows = con.execute("""SELECT DISTINCT a.name FROM accounts a
+            JOIN transactions t ON t.acct = a.id
+            WHERE COALESCE(a.tombstone, 0) = 0 AND COALESCE(t.tombstone, 0) = 0
+              AND COALESCE(t.isChild, 0) = 0 AND a.name IS NOT NULL""").fetchall()
+        con.close()
+        return sorted((r[0] for r in rows), key=str.lower)
+    except Exception:
+        return []
 
 
 def paperless_tags():
@@ -149,7 +113,7 @@ def run_all(year=None):
     path = latest_export()
     businesses = load_config()
     if not path:
-        raise RuntimeError("No bank export uploaded yet")
+        raise RuntimeError("Pull from Actual first")
     if not businesses:
         raise RuntimeError("Add an account in Settings first")
     if not PL_TOKEN:
@@ -263,21 +227,19 @@ HEAD = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 """
 
 INDEX = HEAD + """
-<div class="mut">Paperless receipts matched against your bank export.</div>
+<div class="mut">Paperless receipts matched against your Actual budget.</div>
 <div class="card">
-<form data-busy class="row" method="post" action="{{ url_for('upload') }}" enctype="multipart/form-data">
-<input type="file" name="file" accept=".csv" required>
+{% if actual_on %}<form data-busy class="row" method="post" action="{{ url_for('pull') }}">
 <input type="number" name="year" value="{{ year }}" style="width:90px">
-<button>Upload and check</button></form>
+<button>Pull from Actual and check</button></form>
 <form data-busy class="row" style="margin-top:8px" method="post" action="{{ url_for('rerun') }}">
-<input type="hidden" name="year" value="{{ year }}"><button class="alt">Re-run on latest export</button></form>
-{% if actual_on %}<form data-busy class="row" style="margin-top:8px" method="post" action="{{ url_for('pull') }}">
-<input type="hidden" name="year" value="{{ year }}"><button>Pull from Actual and check</button></form>{% endif %}
+<input type="hidden" name="year" value="{{ year }}"><button class="alt">Re-run on latest pull</button></form>
+{% else %}<div class="mut">Set ACTUAL_URL, ACTUAL_API_KEY and ACTUAL_SYNC_ID to pull from Actual.</div>{% endif %}
 </div>
 {% if not businesses %}<div class="card">No accounts yet. <a href="{{ url_for('settings') }}">Add one in Settings.</a></div>{% endif %}
 {% if r %}
-{% if stale is not none and stale > 14 %}<div class="card" style="border-color:#d9a400">Your newest transaction is {{ stale }} days old. Export from your budget app again for current data.</div>{% endif %}
-<div class="mut">Export {{ r.export }}, newest transaction {{ r.newest_transaction or 'unknown' }}. Checked {{ r.ran_at }}.</div>
+{% if stale is not none and stale > 14 %}<div class="card" style="border-color:#d9a400">Your newest transaction is {{ stale }} days old. Pull from Actual again for current data.</div>{% endif %}
+<div class="mut">Pulled {{ r.export }}, newest transaction {{ r.newest_transaction or 'unknown' }}. Checked {{ r.ran_at }}.</div>
 <div class="row" style="margin:14px 0 0"><label style="margin:0">Viewing</label>
 <select id="biz">{% for b in r.businesses %}<option value="{{ loop.index0 }}">{{ b.name }}</option>{% endfor %}</select></div>
 {% for b in r.businesses %}{% set bi = loop.index0 %}
@@ -314,7 +276,7 @@ INDEX = HEAD + """
 </table></div></details>{% endif %}
 </section>
 {% endfor %}
-{% elif businesses %}<div class="card mut">Nothing yet. Export your transactions and upload the CSV.</div>{% endif %}
+{% elif businesses %}<div class="card mut">Nothing yet. Pull from Actual to run the check.</div>{% endif %}
 <script>
 (function(){var sel=document.getElementById('biz');if(!sel)return;
   function show(){document.querySelectorAll('[data-sec]').forEach(function(x){x.style.display=x.dataset.sec===sel.value?'':'none';});
@@ -374,13 +336,6 @@ document.querySelectorAll('form[data-busy]').forEach(function(f){f.addEventListe
 </main></body></html>"""
 
 SETTINGS = HEAD + """
-{% if not live %}<h2>Bank accounts</h2>
-<div class="mut">Names must match the Account column in your bank export. Accounts found in an uploaded export are added automatically; add any others here.</div>
-<div class="card">
-{% for a in banks %}<form method="post" action="{{ url_for('bank_delete') }}" class="row" style="margin-bottom:6px"><span style="min-width:240px">{{ a }}</span><input type="hidden" name="name" value="{{ a }}"><button class="alt">Remove</button></form>{% endfor %}
-{% if not banks %}<div class="mut" style="margin-bottom:8px">None saved yet.</div>{% endif %}
-<form method="post" action="{{ url_for('bank_add') }}" class="row"><input name="name" required placeholder="Bank account name" style="min-width:240px"><button>Add bank account</button></form>
-</div>{% endif %}
 <h2>Accounts</h2>
 <div class="mut">Each account here is a group you review on the Check page: a name, the Paperless tag its receipts carry, and the bank accounts whose transactions belong to it.</div>
 {% if businesses %}<div class="card scroll"><table><tr><th>Name</th><th>Paperless tag</th><th>Bank accounts</th><th>Also checked</th><th></th></tr>
@@ -401,7 +356,7 @@ SETTINGS = HEAD + """
 {% else %}
 <label>Bank accounts (separate with ;)</label><input name="account" required value="{{ e.account if e else '' }}" placeholder="Checking;Savings">
 <label>Also look for receipts in these accounts (optional, separate with ;)</label><input name="personal" value="{{ e.personal if e else '' }}">
-<div class="mut" style="margin-top:8px">Upload your bank export on the Check page and your bank accounts will show up as tickboxes.</div>
+<div class="mut" style="margin-top:8px">Pull from Actual on the Check page and your accounts will show up as tickboxes.</div>
 {% endif %}
 <div style="margin-top:12px" class="row"><button>{{ 'Save' if e else 'Add account' }}</button>
 {% if e %}<a href="{{ url_for('settings') }}">Cancel</a>{% endif %}</div>
@@ -413,7 +368,7 @@ def page(template, error=None, msg=None, **kw):
     r = load_results()
     kw.setdefault("stale", None)
     return render_template_string(template, css=CSS, r=r, error=error, msg=msg,
-                                  businesses=load_config(), banks=saved_banks(), actual_on=ACTUAL_ON, live=live_export(),
+                                  businesses=load_config(), actual_on=ACTUAL_ON,
                                   year=(r or {}).get("year", dt.date.today().year), **kw)
 
 
@@ -448,21 +403,6 @@ def settings():
     e = items[edit] if edit is not None and 0 <= edit < len(items) else None
     return page(SETTINGS, msg=request.args.get("msg"), tags=paperless_tags(), accounts=export_accounts(),
                 e=e, edit=edit if e else None)
-
-
-@app.post("/settings/bank/add")
-def bank_add():
-    name = request.form.get("name", "").strip()
-    if name:
-        save_banks(saved_banks() + [name])
-    return redirect(url_for("settings", msg="Added %s." % name if name else None))
-
-
-@app.post("/settings/bank/delete")
-def bank_delete():
-    name = request.form.get("name", "")
-    save_banks([x for x in saved_banks() if x != name])
-    return redirect(url_for("settings", msg="Removed %s." % name))
 
 
 @app.post("/settings/add")
@@ -500,28 +440,6 @@ def delete(i):
     return redirect(url_for("settings", msg="Removed."))
 
 
-@app.post("/upload")
-def upload():
-    f = request.files.get("file")
-    if not f or not f.filename.lower().endswith(".csv"):
-        return page(INDEX, error="Choose a .csv file exported from your budget app."), 400
-    first = f.stream.read(2048).decode("utf-8-sig", "ignore").split("\n", 1)[0]
-    f.stream.seek(0)
-    if "Date" not in first or "Amount" not in first:
-        return page(INDEX, error="That doesn't look like an bank export (missing Date and Amount columns)."), 400
-    name = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ".csv"
-    f.save(os.path.join(EXPORTS, name))
-    for old in sorted(glob.glob(os.path.join(EXPORTS, "*.csv")))[:-12]:
-        os.remove(old)
-    if not load_config():
-        return redirect(url_for("settings", msg="Export saved. Add an account to run the check."))
-    try:
-        run_all(parse_year())
-    except Exception as e:
-        return page(INDEX, error="Check failed: %s" % e), 500
-    return redirect(url_for("index", msg="Checked."))
-
-
 @app.post("/pull")
 def pull():
     if not ACTUAL_ON:
@@ -540,9 +458,8 @@ def pull():
         return page(INDEX, error="Pull failed: %s" % e), 502
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    for ext in ("*.csv", "*.zip"):
-        for old in sorted(glob.glob(os.path.join(EXPORTS, ext)))[:-12]:
-            os.remove(old)
+    for old in sorted(glob.glob(os.path.join(EXPORTS, "*.zip")))[:-12]:
+        os.remove(old)
     if not load_config():
         return redirect(url_for("settings", msg="Pulled from Actual. Add an account to run the check."))
     try:
